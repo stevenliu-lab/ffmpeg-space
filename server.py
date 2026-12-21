@@ -7,6 +7,7 @@ import subprocess
 import threading
 import shutil
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
@@ -34,6 +35,25 @@ FFPROBE = shutil.which("ffprobe")  # 沒有就進度回 -1，不影響轉檔
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+# 隱私清理：上傳/產出檔案超過 15 分鐘自動刪除
+def _cleanup_old_files(dirs, max_age=900):
+    while True:
+        time.sleep(60)
+        now = time.time()
+        for d in dirs:
+            try:
+                for name in os.listdir(d):
+                    p = os.path.join(d, name)
+                    try:
+                        if os.path.isfile(p) and now - os.path.getmtime(p) > max_age:
+                            os.remove(p)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+threading.Thread(target=_cleanup_old_files, args=([UPLOAD_DIR, DOWNLOAD_DIR],), daemon=True).start()
 
 VIDEO_FORMATS = {"mp4","mkv","webm","avi","mov","flv","wmv","mpg","ts","m4v","3gp","ogv","gif"}
 AUDIO_FORMATS = {"mp3","wav","flac","ogg","m4a","aac","opus","wma","aiff"}
