@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ffmpeg 轉碼器</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans TC", sans-serif; background: #0f172a; color: #e2e8f0; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 16px; }
+.card { width: 100%; max-width: 560px; background: #1e293b; border-radius: 12px; padding: 24px; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.3); }
+h1 { margin: 0 0 16px; font-size: 20px; text-align: center; color: #f8fafc; }
+.dropzone { border: 2px dashed #334155; border-radius: 10px; padding: 32px 16px; text-align: center; cursor: pointer; transition: border-color 0.2s, background 0.2s; position: relative; }
+.dropzone:hover, .dropzone.dragover { border-color: #38bdf8; background: #0f172a; }
+.dropzone input { display: none; }
+.dropzone p { margin: 6px 0 0; color: #94a3b8; }
+.dropzone .hint { font-size: 14px; color: #64748b; margin-top: 4px; }
+.row { display: flex; gap: 10px; margin: 14px 0; flex-wrap: wrap; align-items: center; }
+label { font-size: 14px; color: #cbd5e1; }
+select { flex: 1; min-width: 110px; padding: 10px 12px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: #e2e8f0; font-size: 14px; cursor: pointer; }
+select:focus { outline: none; border-color: #38bdf8; }
+button { width: 100%; padding: 12px; background: #38bdf8; color: #000; border: none; border-radius: 8px; font-size: 16px; font-weight: 700; cursor: pointer; margin-top: 4px; }
+button:disabled { background: #475569; color: #94a3b8; cursor: not-allowed; }
+.progress { margin-top: 16px; display: none; }
+.progress-bar { height: 10px; background: #334155; border-radius: 6px; overflow: hidden; width: 100%; }
+.progress-fill { height: 100%; width: 0%; background: #38bdf8; transition: width 0.3s; }
+.progress-text { font-size: 13px; color: #94a3b8; margin-top: 6px; text-align: right; }
+.download { margin-top: 14px; text-align: center; display: none; }
+.download a { display: inline-block; padding: 12px 24px; background: #22c55e; color: #fff; border-radius: 8px; text-decoration: none; font-weight: 700; font-size: 15px; }
+.download a:hover { background: #16a34a; }
+.msg { margin-top: 10px; font-size: 13px; color: #ef4444; min-height: 16px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>ffmpeg 轉碼器</h1>
+  <div class="dropzone" id="dropzone">
+    <p id="fileName">尚未選擇檔案</p>
+    <p class="hint">拖放檔案至此，或點選上傳</p>
+    <input type="file" id="fileInput">
+  </div>
+  <div class="row">
+    <label>格式</label>
+    <select id="fmt">
+      <option value="mp4">MP4</option>
+      <option value="mkv">MKV</option>
+      <option value="webm">WEBM</option>
+      <option value="mp3">MP3</option>
+      <option value="wav">WAV</option>
+      <option value="flac">FLAC</option>
+      <option value="gif">GIF</option>
+    </select>
+  </div>
+  <div class="row">
+    <label>畫質</label>
+    <select id="quality"><option value="高">高</option><option value="中">中</option><option value="低">低</option></select>
+  </div>
+  <div class="row">
+    <label id="resLabel">解析度（影片）</label>
+    <select id="resolution"><option value="原始">原始</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select>
+  </div>
+  <button id="convertBtn">開始轉換</button>
+  <div class="progress" id="progress">
+    <div class="progress-bar"><div class="progress-fill" id="fill"></div></div>
+    <div class="progress-text" id="pct">0%</div>
+  </div>
+  <div class="msg" id="msg"></div>
+  <div class="download" id="download"><a id="downloadLink" download>下載成品</a></div>
+</div>
+<script>
+var AUDIO = ["mp3","wav","flac"];
+var fmtSel = document.getElementById("fmt");
+var resSel = document.getElementById("resolution");
+var resLabel = document.getElementById("resLabel");
+var dropzone = document.getElementById("dropzone");
+var fileInput = document.getElementById("fileInput");
+var fileName = document.getElementById("fileName");
+var convertBtn = document.getElementById("convertBtn");
+var progress = document.getElementById("progress");
+var fill = document.getElementById("fill");
+var pct = document.getElementById("pct");
+var msg = document.getElementById("msg");
+var downloadBox = document.getElementById("download");
+var downloadLink = document.getElementById("downloadLink");
+
+var selectedFile = null;
+var jobId = null;
+
+fmtSel.addEventListener("change", function() {
+  var audio = AUDIO.indexOf(fmtSel.value) !== -1;
+  resSel.disabled = audio;
+  resSel.style.opacity = audio ? 0.5 : 1;
+  resLabel.style.opacity = audio ? 0.5 : 1;
+});
+
+dropzone.addEventListener("click", function() { fileInput.click(); });
+fileInput.addEventListener("change", function() {
+  selectedFile = fileInput.files[0] || null;
+  fileName.textContent = selectedFile ? selectedFile.name : "尚未選擇檔案";
+});
+dropzone.addEventListener("dragover", function(e) { e.preventDefault(); dropzone.classList.add("dragover"); });
+dropzone.addEventListener("dragleave", function() { dropzone.classList.remove("dragover"); });
+dropzone.addEventListener("drop", function(e) {
+  e.preventDefault();
+  dropzone.classList.remove("dragover");
+  var f = e.dataTransfer.files[0];
+  if (f) { selectedFile = f; fileName.textContent = f.name; }
+});
+
+convertBtn.addEventListener("click", function() {
+  if (!selectedFile) { msg.textContent = "請先選擇檔案"; return; }
+  var fd = new FormData();
+  fd.append("file", selectedFile);
+  fd.append("format", fmtSel.value);
+  fd.append("quality", document.getElementById("quality").value);
+  fd.append("resolution", resSel.value);
+  convertBtn.disabled = true;
+  convertBtn.textContent = "轉換中…";
+  progress.style.display = "block";
+  downloadBox.style.display = "none";
+  msg.textContent = "";
+  fetch("/api/convert", { method: "POST", body: fd })
+    .then(function(r) {
+      if (!r.ok) throw new Error("上傳失敗");
+      return r.json();
+    })
+    .then(function(j) {
+      jobId = j.id;
+      poll();
+    })
+    .catch(function(e) {
+      msg.textContent = e.message;
+      convertBtn.disabled = false;
+      convertBtn.textContent = "開始轉換";
+      progress.style.display = "none";
+    });
+});
+
+function poll() {
+  fetch("/api/progress?id=" + encodeURIComponent(jobId))
+    .then(function(r) { return r.json(); })
+    .then(function(j) {
+      if (j.error) { msg.textContent = j.error; resetBtn(); return; }
+      var show = j.progress < 0 ? "計算中…" : j.progress + "%";
+      pct.textContent = show;
+      fill.style.width = (j.progress < 0 ? 0 : j.progress) + "%";
+      if (j.status === "done") {
+        progress.style.display = "none";
+        downloadBox.style.display = "block";
+        downloadLink.href = "/api/download?id=" + encodeURIComponent(jobId);
+        downloadLink.textContent = "下載 " + (j.filename || "成品");
+        resetBtn();
+        return;
+      }
+      if (j.status === "error") {
+        msg.textContent = j.error || "轉換失敗";
+        resetBtn();
+        return;
+      }
+      setTimeout(poll, 1000);
+    })
+    .catch(function() { setTimeout(poll, 1000); });
+}
+
+function resetBtn() {
+  convertBtn.disabled = false;
+  convertBtn.textContent = "開始轉換";
+}
+</script>
+</body>
+</html>
