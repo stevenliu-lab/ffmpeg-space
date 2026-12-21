@@ -7,6 +7,7 @@ Built for Muse Spaces — 非官方專案，與 Meta 無關。
 * **支援影片格式**：mp4, mkv, webm, avi, mov, flv, wmv, mpg, ts, m4v, 3gp, ogv, gif
 * **支援音訊格式**：mp3, wav, flac, ogg, m4a, aac, opus, wma, aiff
 * **實用功能**：可自訂畫質與解析度
+* **隱私保護**：第三方轉檔網站有可能偷偷備份你上傳的檔案；這個工具跑在你自己的 Muse 空間裡，上傳的原檔與轉好的成品 15 分鐘後自動刪除，不留備份
 
 ## 在 Muse 上使用
 
