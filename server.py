@@ -25,7 +25,7 @@ def find_ffmpeg():
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
     except ImportError:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "imageio-ffmpeg"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "imageio-ffmpeg"])
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
 
