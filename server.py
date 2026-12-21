@@ -5,6 +5,8 @@ import uuid
 import cgi
 import subprocess
 import threading
+import shutil
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
@@ -13,6 +15,22 @@ PORT = 8766
 UPLOAD_DIR = "uploads"
 DOWNLOAD_DIR = "downloads"
 INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+
+def find_ffmpeg():
+    """系統有 ffmpeg 就用系統的；沒有就自動 pip 裝 imageio-ffmpeg 備援。"""
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "imageio-ffmpeg"])
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+
+FFMPEG = find_ffmpeg()
+FFPROBE = shutil.which("ffprobe")  # 沒有就進度回 -1，不影響轉檔
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -40,7 +58,7 @@ TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
 def get_duration(path):
     try:
         out = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+            [FFPROBE or "ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", path],
             stderr=subprocess.DEVNULL, text=True,
         )
@@ -49,7 +67,7 @@ def get_duration(path):
         return None
 
 def build_ffmpeg_args(in_path, out_path, fmt, quality, resolution):
-    args = ["ffmpeg", "-y", "-i", in_path]
+    args = [FFMPEG, "-y", "-i", in_path]
     vs = QUALITY_SETTINGS[quality]
     if fmt in VIDEO_FORMATS:
         if fmt == "webm":
