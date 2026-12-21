@@ -8,13 +8,15 @@ Built for Muse Spaces — 非官方專案，與 Meta 無關。
 * **支援音訊格式**：mp3, wav, flac, ogg, m4a, aac, opus, wma, aiff
 * **實用功能**：可自訂畫質與解析度
 
-## 使用方式（Muse 用戶）
+## 在 Muse 上使用
 
-不需要在自己電腦上安裝任何程式，只要將本專案掛載到你自己的 **Muse** 環境即可直接使用：
+不用自己設定環境，直接複製下面這段話貼給你的 **Muse**，它就會自動幫你裝好環境並掛載完成：
 
-1. 複製本專案的 GitHub 網址：`https://github.com/stevenliu-lab/ffmpeg-space`
-2. 打開你的 **Muse**，選擇匯入／掛載 GitHub 專案並貼上網址
-3. 等待環境自動啟動後，即可直接透過介面開始轉檔
+```text
+請幫我把 https://github.com/stevenliu-lab/ffmpeg-space 掛載成一個 fullstack 空間（執行 server.py 搭配 index.html），並順便確認環境裡有安裝 ffmpeg。
+```
+
+掛好之後，在側邊欄點開空間就能直接上傳檔案轉檔。
 
 ---
 
