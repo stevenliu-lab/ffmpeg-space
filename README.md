@@ -14,7 +14,7 @@ Built for Muse Spaces — 非官方專案，與 Meta 無關。
 不用自己設定環境，直接複製下面這段話貼給你的 **Muse**，它就會自動幫你裝好環境並掛載完成：
 
 ```text
-請幫我把 https://github.com/stevenliu-lab/ffmpeg-space 掛載成一個 fullstack 空間（執行 server.py 搭配 index.html），並順便確認環境裡有安裝 ffmpeg。
+請幫我把 https://github.com/stevenliu-lab/ffmpeg-space 掛載成一個 fullstack 空間（執行 server.py 搭配 index.html），並順便確認環境裡有安裝 ffmpeg。重要：轉檔必須用背景任務加前端輪詢進度，不要在單次請求裡同步等 ffmpeg 跑完，空間單次請求有 30 秒上限，同步等會被砍掉報錯。
 ```
 
 掛好之後，在側邊欄點開空間就能直接上傳檔案轉檔。
