@@ -1,0 +1,55 @@
+/* ffmpeg 轉碼器 — dark slate workbench, ported from the original
+   ~/workspace/ffmpeg-space/index.html palette. Dark in both modes: the
+   tool is a dark console by design. */
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0f172a;
+  --surface: #1e293b;
+  --surface-alt: #0f172a;
+  --text: #e2e8f0;
+  --dim: #94a3b8;
+  --faint: #64748b;
+  --border: #334155;
+  --border-soft: #334155;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-tint: rgba(56, 189, 248, 0.14);
+  --on-accent: #082f49;
+  --disabled: #475569;
+  --success: #22c55e;
+  --success-hover: #16a34a;
+  --error: #f87171;
+  --error-bg: rgba(239, 68, 68, 0.12);
+  --error-border: rgba(239, 68, 68, 0.4);
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}

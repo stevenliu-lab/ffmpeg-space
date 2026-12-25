@@ -1,0 +1,8 @@
+{
+  "description": "An ffmpeg media converter: upload a video or audio file, choose output format, quality and resolution, watch conversion progress, and download the result.",
+  "entry": "client/dist/index.html",
+  "name": "ffmpeg 轉碼器",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ffmpeg-zhuan-ma-qi"
+}
