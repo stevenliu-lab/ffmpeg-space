@@ -11,7 +11,7 @@
 // pattern as the yt-dlp 下載器 space.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, eq, lt } from "drizzle-orm";
+import { and, asc, desc, eq, lt, ne, or } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -30,6 +30,14 @@ const MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
 // Uploaded inputs, finished outputs and job rows are deleted 15 minutes
 // after the job last changed state, so nothing lingers on the server.
 const RETENTION_MS = 15 * 60 * 1000;
+// An uploading/converting job with no progress for this long is dead
+// (page closed mid-upload, background agent session recycled). Upload
+// chunks and agent progress reports touch updatedAt as they arrive, so
+// 20 minutes of silence is not a slow conversion. Marking it failed
+// matters now that the client persists and restores the job id: a stuck
+// job must not lock the restored page in "轉換中" forever.
+const STALE_JOB_MS = 20 * 60 * 1000;
+const STALE_MESSAGE = "轉換中斷或逾時，請重新選擇檔案再試一次";
 // Inputs up to this size convert in the privileged handler; the base64
 // round trip (input + output) stays under the daemon's truncation limit.
 const DIRECT_MAX_INPUT_BYTES = 6_000_000;
@@ -178,22 +186,102 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 type Job = typeof schema.jobs.$inferSelect;
 
-// Delete every job untouched for over 15 minutes: its input blob, output
-// blob, leftover chunks and the row itself. Active uploads/conversions
-// keep updatedAt fresh (chunk and progress calls touch it), so only
-// finished, failed or abandoned jobs expire.
+// Stable identity of whoever is calling, for latest-job recovery: a job
+// is only handed back to the person who created it (or the space owner,
+// for jobs created before this was recorded). Share-link guests have no
+// per-person identity here, so they recover from browser storage only —
+// returning "the latest job" to them would leak someone else's file.
+function viewerKey(ctx: Ctx): string | null {
+  const viewer = ctx.viewer;
+  if (!viewer) return null;
+  if (viewer.source === "peer") return `peer:${viewer.museId}`;
+  if (viewer.source === "local") {
+    return viewer.onBehalfOf ? `peer:${viewer.onBehalfOf.museId}` : `local:${viewer.userId}`;
+  }
+  return null;
+}
+
+// Sweep dead and expired jobs. First, an uploading/converting job silent
+// for over 20 minutes is marked failed (not deleted) so a page that
+// restored its job id sees a retryable failure instead of polling a
+// corpse forever. Then every finished/failed job untouched for over 15
+// minutes is deleted with its input blob, output blob and leftover
+// chunks. Active uploads/conversions keep updatedAt fresh (chunk and
+// progress calls touch it), so they are never swept mid-flight.
 async function cleanupExpiredJobs(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
+  const stale = await db
+    .select()
+    .from(schema.jobs)
+    .where(
+      and(
+        or(eq(schema.jobs.status, "uploading"), eq(schema.jobs.status, "converting")),
+        lt(schema.jobs.updatedAt, new Date(Date.now() - STALE_JOB_MS)),
+      ),
+    );
+  for (const job of stale) {
+    if (job.inputBlobKey) await ctx.blobs.delete(job.inputBlobKey).catch(() => {});
+    await db.batch([
+      db
+        .update(schema.jobs)
+        .set({ status: "failed", message: STALE_MESSAGE, inputBlobKey: null, updatedAt: new Date() })
+        .where(eq(schema.jobs.id, job.id)),
+      db.delete(schema.jobChunks).where(eq(schema.jobChunks.jobId, job.id)),
+    ]);
+  }
   const cutoff = new Date(Date.now() - RETENTION_MS);
-  const expired = await db.select().from(schema.jobs).where(lt(schema.jobs.updatedAt, cutoff));
+  const expired = await db
+    .select()
+    .from(schema.jobs)
+    .where(
+      and(
+        ne(schema.jobs.status, "uploading"),
+        ne(schema.jobs.status, "converting"),
+        lt(schema.jobs.updatedAt, cutoff),
+      ),
+    );
   for (const job of expired) {
     if (job.inputBlobKey) await ctx.blobs.delete(job.inputBlobKey).catch(() => {});
     if (job.blobKey) await ctx.blobs.delete(job.blobKey).catch(() => {});
     await db.delete(schema.jobChunks).where(eq(schema.jobChunks.jobId, job.id));
     await db.delete(schema.jobs).where(eq(schema.jobs.id, job.id));
   }
-  if (expired.length > 0) ctx.invalidateQueries();
+  if (stale.length > 0 || expired.length > 0) ctx.invalidateQueries();
   return expired.length;
+}
+
+// Everything a restored page needs to rebuild the form and the download
+// button from just a job id (or from the latest-job recovery).
+const jobSnapshotSchema = z.object({
+  jobId: z.string(),
+  status: z.enum(["uploading", "converting", "completed", "failed"]),
+  progress: z.number(),
+  message: z.string(),
+  downloadUrl: z.string().nullable(),
+  filename: z.string().nullable(),
+  fileSize: z.number().nullable(),
+  inputName: z.string(),
+  format: z.enum(ALL_FORMATS),
+  quality: z.enum(["高", "中", "低"]),
+  resolution: z.enum(["原始", "1080p", "720p", "480p"]),
+  startedAtMs: z.number(),
+});
+
+async function jobSnapshot(ctx: Ctx, job: Job): Promise<z.infer<typeof jobSnapshotSchema>> {
+  return {
+    jobId: job.id,
+    status: job.status,
+    progress: job.progress,
+    message: job.message,
+    downloadUrl: job.blobKey ? await ctx.blobs.getUrl(job.blobKey) : null,
+    filename: job.filename,
+    fileSize: job.fileSize,
+    inputName: job.inputName,
+    format: job.format as Format,
+    quality: job.quality as Quality,
+    resolution: job.resolution as Resolution,
+    startedAtMs: job.createdAt.getTime(),
+  };
 }
 
 async function startAgentConvert(ctx: Ctx, job: Job, inputBlobKey: string) {
@@ -270,6 +358,7 @@ export const Actions = {
       const jobId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       await ctx.db<typeof schema>().insert(schema.jobs).values({
         id: jobId,
+        viewerKey: viewerKey(ctx),
         inputName: args.filename,
         format: args.format,
         quality: args.quality,
@@ -420,17 +509,18 @@ export const Actions = {
   }),
 
   getJob: defineAction({
-    description: "查詢轉檔作業的狀態、進度與訊息；完成時附上成品下載連結。",
+    description:
+      "查詢轉檔作業的狀態、進度、原始檔名與轉換選項；完成時附上成品下載連結，讓重載後的頁面恢復狀態。",
     request: z.object({ jobId: z.string().min(1).max(64) }),
     response: z.object({
-      status: z.enum(["uploading", "converting", "completed", "failed"]),
-      progress: z.number(),
+      found: z.boolean(),
+      job: jobSnapshotSchema.nullable(),
       message: z.string(),
-      downloadUrl: z.string().nullable(),
-      filename: z.string().nullable(),
-      fileSize: z.number().nullable(),
     }),
     async handler(ctx, args) {
+      // Cleanup first: it marks a long-silent job failed and deletes
+      // expired ones, so the snapshot below is already the truth a
+      // restored page should show.
       await cleanupExpiredJobs(ctx);
       const [job] = await ctx
         .db<typeof schema>()
@@ -439,19 +529,40 @@ export const Actions = {
         .where(eq(schema.jobs.id, args.jobId));
       if (!job) {
         return {
-          status: "failed" as const, progress: 0,
+          found: false,
+          job: null,
           message: "找不到此作業，或檔案已超過 15 分鐘自動刪除",
-          downloadUrl: null, filename: null, fileSize: null,
         };
       }
-      return {
-        status: job.status,
-        progress: job.progress,
-        message: job.message,
-        downloadUrl: job.blobKey ? await ctx.blobs.getUrl(job.blobKey) : null,
-        filename: job.filename,
-        fileSize: job.fileSize,
-      };
+      return { found: true, job: await jobSnapshot(ctx, job), message: job.message };
+    },
+  }),
+
+  getLatestJob: defineAction({
+    description:
+      "回傳呼叫者自己最近一個轉檔任務（檔名、選項、狀態、完成檔案連結），讓遺失本地狀態的頁面接回來；不回傳別人的任務。",
+    request: z.object({}),
+    response: z.object({ job: jobSnapshotSchema.nullable() }),
+    async handler(ctx) {
+      // The latest job reveals what was converted and hands out the
+      // finished file, so it goes only to its creator. The owner also
+      // gets jobs recorded before creator identity existed. Guests of a
+      // shared copy recover from their browser storage instead.
+      const key = viewerKey(ctx);
+      if (key === null && !ctx.viewer?.isOwner) return { job: null };
+      await cleanupExpiredJobs(ctx);
+      const db = ctx.db<typeof schema>();
+      const [job] =
+        key !== null
+          ? await db
+              .select()
+              .from(schema.jobs)
+              .where(eq(schema.jobs.viewerKey, key))
+              .orderBy(desc(schema.jobs.createdAt))
+              .limit(1)
+          : await db.select().from(schema.jobs).orderBy(desc(schema.jobs.createdAt)).limit(1);
+      if (!job) return { job: null };
+      return { job: await jobSnapshot(ctx, job) };
     },
   }),
 

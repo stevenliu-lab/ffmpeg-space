@@ -1,6 +1,12 @@
 // ffmpeg 轉碼器 — port of ~/workspace/ffmpeg-space/index.html:
 // 拖放/點選上傳 → 選格式（影片 13 種、音訊 9 種）/畫質/解析度 →
 // 上傳進度 → 轉換進度 → 下載成品（手機走系統分享存檔，比照 yt-dlp 空間）。
+//
+// 畫面狀態持久化：格式、畫質、解析度、原始檔名、任務編號存在
+// localStorage，頁面重新載入、切換 App、離開再回來都會恢復並繼續輪詢
+// getJob，完成後下載按鈕還在。localStorage 被清掉時，改向伺服器問自己
+// 最近一個任務（getLatestJob，只回給建立者本人）接回來。檔案本身無法持久
+// 保存，重載後要重新轉換需重新選擇檔案。
 
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -17,6 +23,59 @@ type Format = (typeof VIDEO_FORMATS)[number] | (typeof AUDIO_FORMATS)[number];
 type Quality = "高" | "中" | "低";
 type Resolution = "原始" | "1080p" | "720p" | "480p";
 type ConvertResult = ApiResponse<typeof api, "startConvert">;
+
+const ALL_FORMATS: readonly string[] = [...VIDEO_FORMATS, ...AUDIO_FORMATS];
+const QUALITIES: Quality[] = ["高", "中", "低"];
+const RESOLUTIONS: Resolution[] = ["原始", "1080p", "720p", "480p"];
+
+type PersistedState = {
+  format: Format;
+  quality: Quality;
+  resolution: Resolution;
+  inputName: string | null;
+  jobId: string | null;
+  // A job the user cleared (or that expired) must not be resurrected by
+  // the server-side latest-job recovery on the next load.
+  dismissedJobId: string | null;
+};
+
+const STORAGE_KEY = "ffmpeg-converter-state-v1";
+
+function loadPersistedState(): PersistedState {
+  const fallback: PersistedState = {
+    format: "mp4",
+    quality: "高",
+    resolution: "原始",
+    inputName: null,
+    jobId: null,
+    dismissedJobId: null,
+  };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    return {
+      format: ALL_FORMATS.includes(parsed.format as string)
+        ? (parsed.format as Format)
+        : "mp4",
+      quality: QUALITIES.includes(parsed.quality as Quality)
+        ? (parsed.quality as Quality)
+        : "高",
+      resolution: RESOLUTIONS.includes(parsed.resolution as Resolution)
+        ? (parsed.resolution as Resolution)
+        : "原始",
+      inputName:
+        typeof parsed.inputName === "string" && parsed.inputName ? parsed.inputName : null,
+      jobId: typeof parsed.jobId === "string" && parsed.jobId ? parsed.jobId : null,
+      dismissedJobId:
+        typeof parsed.dismissedJobId === "string" && parsed.dismissedJobId
+          ? parsed.dismissedJobId
+          : null,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 const MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
 const CHUNK_BYTES = 2 * 1024 * 1024;
@@ -35,18 +94,50 @@ async function chunkToBase64(file: File, start: number, end: number): Promise<st
 type Phase = "idle" | "uploading" | "converting" | "done" | "error";
 
 export function App() {
+  // Read once on mount; every change below is written back by the persist
+  // effect, so a reload / app switch restores exactly where the user left.
+  const [restored] = useState<PersistedState>(loadPersistedState);
   const [file, setFile] = useState<File | null>(null);
-  const [format, setFormat] = useState<Format>("mp4");
-  const [quality, setQuality] = useState<Quality>("高");
-  const [resolution, setResolution] = useState<Resolution>("原始");
+  const [inputName, setInputName] = useState<string | null>(restored.inputName);
+  const [format, setFormat] = useState<Format>(restored.format);
+  const [quality, setQuality] = useState<Quality>(restored.quality);
+  const [resolution, setResolution] = useState<Resolution>(restored.resolution);
   const [phase, setPhase] = useState<Phase>("idle");
   const [uploadPct, setUploadPct] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
   const [result, setResult] = useState<ConvertResult | null>(null);
-  const [pendingJobId, setPendingJobId] = useState<string | null>(null);
+  const [pendingJobId, setPendingJobId] = useState<string | null>(restored.jobId);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(restored.dismissedJobId);
   const [dragover, setDragover] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Once the user touches the form, a late latest-job recovery must not
+  // overwrite what they picked.
+  const interactedRef = useRef(false);
+  const adoptedLatestRef = useRef(false);
+  const syncedJobRef = useRef<string | null>(null);
+  // True only while this page session is uploading chunks. A restored job
+  // still in "uploading" without it means the page died mid-upload and
+  // the file is gone, so it can never finish.
+  const activeUploadRef = useRef(false);
+
+  // Persist form + job state on every change.
+  useEffect(() => {
+    try {
+      const state: PersistedState = {
+        format,
+        quality,
+        resolution,
+        inputName,
+        jobId: pendingJobId,
+        dismissedJobId,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Storage unavailable (private mode / cleared): the server-side
+      // latest-job recovery below is the fallback.
+    }
+  }, [format, quality, resolution, inputName, pendingJobId, dismissedJobId]);
   // The finished file, fetched as soon as conversion completes so the save
   // tap can act synchronously inside the user gesture (same as yt-dlp 空間:
   // fetching on tap loses the gesture in mobile webviews).
@@ -60,32 +151,119 @@ export function App() {
     queryKey: ["job", pendingJobId],
     queryFn: () => api.getJob({ jobId: pendingJobId ?? "" }),
     enabled: pendingJobId !== null,
-    refetchInterval: (query) =>
-      query.state.data?.status === "converting" || query.state.data?.status === "uploading"
-        ? 2000
-        : false,
+    // Poll until a terminal state. This resumes automatically after a
+    // reload because pendingJobId is restored from localStorage; polling
+    // also runs before the first response lands (data still undefined).
+    refetchInterval: (query) => {
+      const status = query.state.data?.job?.status;
+      return status === "completed" || status === "failed" || query.state.data?.found === false
+        ? false
+        : 2000;
+    },
+    refetchOnWindowFocus: true,
   });
-  const jobData = pendingJobId !== null ? job.data : undefined;
+  const jobData = pendingJobId !== null ? (job.data?.job ?? undefined) : undefined;
+  const jobGone = pendingJobId !== null && job.data?.found === false;
   const completed = phase === "done" || jobData?.status === "completed";
   const downloadUrl = result?.downloadUrl ?? jobData?.downloadUrl ?? null;
   const downloadFilename = result?.filename ?? jobData?.filename ?? null;
   const downloadSize = result?.fileSize ?? jobData?.fileSize ?? null;
+  const refetchJob = job.refetch;
 
+  // Returning from another app: timers may have been throttled while
+  // away, so refresh the job state immediately when the page is visible.
   useEffect(() => {
-    if (jobData?.status === "completed") setPhase("done");
-    if (jobData?.status === "failed") {
+    if (pendingJobId === null) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refetchJob();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, [pendingJobId, refetchJob]);
+
+  // Server-side recovery: no persisted job id (storage cleared, new
+  // device, or the page died before createJob returned the id) — adopt
+  // the most recent job and rebuild the form from it.
+  const latestJob = useQuery({
+    queryKey: ["latestJob"],
+    queryFn: () => api.getLatestJob({}),
+    enabled: restored.jobId === null,
+    staleTime: Infinity,
+    retry: false,
+  });
+  useEffect(() => {
+    const recovered = latestJob.data?.job;
+    if (!recovered || adoptedLatestRef.current || interactedRef.current) return;
+    if (recovered.jobId === dismissedJobId) return;
+    adoptedLatestRef.current = true;
+    setFormat(recovered.format);
+    setQuality(recovered.quality);
+    setResolution(recovered.resolution);
+    setInputName(recovered.inputName);
+    setPendingJobId(recovered.jobId);
+  }, [latestJob.data, dismissedJobId]);
+
+  // A restored job id alone is enough to rebuild the form from the
+  // server's copy of the job (once per job, never overwriting picks).
+  useEffect(() => {
+    if (!jobData || pendingJobId === null || syncedJobRef.current === pendingJobId) return;
+    if (interactedRef.current) return;
+    syncedJobRef.current = pendingJobId;
+    setFormat(jobData.format);
+    setQuality(jobData.quality);
+    setResolution(jobData.resolution);
+    setInputName(jobData.inputName);
+  }, [jobData, pendingJobId]);
+
+  // Drive the phase from the server's job state so a restored page shows
+  // converting / completed / failed exactly as if it never left.
+  useEffect(() => {
+    if (jobGone && pendingJobId !== null) {
+      // Expired or deleted: drop it (remembered as dismissed) instead of
+      // resurrecting the same error on every load.
+      setDismissedJobId(pendingJobId);
+      setPendingJobId(null);
+      setResult(null);
+      setPhase("error");
+      setError(job.data?.message || "找不到此作業，或檔案已超過 15 分鐘自動刪除");
+      return;
+    }
+    if (!jobData) return;
+    if (jobData.status === "completed") {
+      setPhase((prev) => (prev === "uploading" ? prev : "done"));
+    } else if (jobData.status === "failed") {
+      // While a retry is uploading, the previous job's failure must not
+      // stomp the new attempt's phase.
+      if (activeUploadRef.current) return;
       setPhase("error");
       setError(jobData.message || "轉換失敗");
+    } else if (jobData.status === "converting") {
+      setPhase((prev) => (prev === "uploading" || prev === "converting" ? prev : "converting"));
+    } else if (jobData.status === "uploading" && !activeUploadRef.current) {
+      // Restored mid-upload: the file only existed in the dead page, so
+      // this job can never finish. Fail it here and let the user retry
+      // instead of polling "上傳中" until the server stale timeout.
+      if (pendingJobId !== null) setDismissedJobId(pendingJobId);
+      setPendingJobId(null);
+      setResult(null);
+      setPhase("error");
+      setError("上傳中斷，請重新選擇檔案再試一次");
     }
-  }, [jobData?.status, jobData?.message]);
+  }, [jobData, jobGone, job.data?.message, pendingJobId]);
 
+  const startedAtMs = jobData?.startedAtMs ?? null;
   useEffect(() => {
     if (phase !== "converting") return;
-    setElapsed(0);
-    const started = Date.now();
-    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    const started = startedAtMs ?? Date.now();
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [phase]);
+  }, [phase, startedAtMs]);
 
   // Prefetch the finished file (up to 64MB; bigger files save through the
   // direct link instead of being held in memory).
@@ -116,6 +294,9 @@ export function App() {
   }, [downloadUrl, downloadFilename, downloadSize]);
 
   function resetResult() {
+    // Remember the cleared job so latest-job recovery does not bring it
+    // back on the next load.
+    if (pendingJobId !== null) setDismissedJobId(pendingJobId);
     setResult(null);
     setPendingJobId(null);
     setPhase("idle");
@@ -123,7 +304,9 @@ export function App() {
   }
 
   function pickFile(next: File | null) {
+    interactedRef.current = true;
     setFile(next);
+    if (next) setInputName(next.name);
     resetResult();
     if (next && next.size > MAX_UPLOAD_BYTES) {
       setError(`檔案太大了（${formatSize(next.size)}），上限 128MB`);
@@ -150,6 +333,11 @@ export function App() {
         quality,
         resolution: isAudio ? "原始" : resolution,
       });
+      // Persist the job id the moment it exists, before uploading: if
+      // the page dies from here on, the restored page keeps polling
+      // this job and the finished download button survives.
+      setPendingJobId(jobId);
+      setDismissedJobId(null);
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
       for (let index = 0; index < totalChunks; index++) {
         const dataBase64 = await chunkToBase64(
@@ -180,6 +368,9 @@ export function App() {
       setPhase("error");
       setError(mutationError instanceof Error ? mutationError.message : "轉換失敗，請再試一次");
     },
+    onSettled: () => {
+      activeUploadRef.current = false;
+    },
   });
 
   function handleConvert() {
@@ -191,9 +382,12 @@ export function App() {
       setError(`檔案太大了（${formatSize(file.size)}），上限 128MB`);
       return;
     }
+    interactedRef.current = true;
+    activeUploadRef.current = true;
     setError("");
     setResult(null);
-    setPendingJobId(null);
+    // Keep the previous job id until createJob returns the new one, so a
+    // reload in between still restores a real job instead of a blank form.
     setUploadPct(0);
     setPhase("uploading");
     convert.mutate();
@@ -256,6 +450,7 @@ export function App() {
           <button
             type="button"
             aria-label="選擇要轉換的檔案"
+            disabled={busy}
             onClick={() => fileInputRef.current?.click()}
             onDragOver={(event) => {
               event.preventDefault();
@@ -270,10 +465,16 @@ export function App() {
             }`}
           >
             <span className="block break-all text-base text-[var(--text)]">
-              {file ? file.name : "尚未選擇檔案"}
+              {file ? file.name : (inputName ?? "尚未選擇檔案")}
             </span>
             <span className="mt-1 block text-sm text-[var(--dim)]">
-              {file ? formatSize(file.size) : "拖放檔案至此，或點選上傳（上限 128MB）"}
+              {file
+                ? formatSize(file.size)
+                : inputName
+                  ? busy || completed
+                    ? "上次選擇的檔案"
+                    : "頁面重新載入後檔案需重新選擇，點此重新選擇"
+                  : "拖放檔案至此，或點選上傳（上限 128MB）"}
             </span>
           </button>
           <input
@@ -292,7 +493,9 @@ export function App() {
             <select
               id="format"
               value={format}
+              disabled={busy}
               onChange={(event) => {
+                interactedRef.current = true;
                 setFormat(event.target.value as Format);
                 resetResult();
               }}
@@ -321,7 +524,11 @@ export function App() {
             <select
               id="quality"
               value={quality}
-              onChange={(event) => setQuality(event.target.value as Quality)}
+              disabled={busy}
+              onChange={(event) => {
+                interactedRef.current = true;
+                setQuality(event.target.value as Quality);
+              }}
               className={selectClass}
             >
               <option value="高">高</option>
@@ -339,8 +546,11 @@ export function App() {
             <select
               id="resolution"
               value={resolution}
-              disabled={isAudio}
-              onChange={(event) => setResolution(event.target.value as Resolution)}
+              disabled={isAudio || busy}
+              onChange={(event) => {
+                interactedRef.current = true;
+                setResolution(event.target.value as Resolution);
+              }}
               className={selectClass}
             >
               <option value="原始">原始</option>
@@ -423,6 +633,17 @@ export function App() {
             >
               {`下載 ${downloadFilename ?? "成品"}${downloadSize ? `（${formatSize(downloadSize)}）` : ""}`}
             </a>
+          )}
+
+          {/* 清除任務狀態：恢復的任務卡住或不想等時，回到乾淨表單重試 */}
+          {pendingJobId !== null && phase !== "uploading" && (
+            <button
+              type="button"
+              onClick={resetResult}
+              className="mt-3 block w-full py-1 text-center text-sm text-[var(--dim)] underline"
+            >
+              清除目前任務，重新開始
+            </button>
           )}
 
           <p className="mt-4 text-center text-[13px] leading-relaxed text-[var(--dim)]">

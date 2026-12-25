@@ -13,6 +13,9 @@ export const jobs = sqliteTable("jobs", {
   }).notNull(),
   progress: real("progress").notNull().default(0),
   message: text("message").notNull().default(""),
+  // Who created the job (verified viewer identity), so latest-job
+  // recovery can hand a finished file back to its creator and nobody else.
+  viewerKey: text("viewer_key"),
   inputBlobKey: text("input_blob_key"),
   blobKey: text("blob_key"),
   filename: text("filename"),
