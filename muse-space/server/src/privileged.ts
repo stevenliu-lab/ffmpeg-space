@@ -1,4 +1,4 @@
-// Native host work for the ffmpeg 轉碼器: running the system ffmpeg on an
+// Native host work for the 媒體轉碼器: running the system ffmpeg on an
 // uploaded file. Actions reach this handler only through
 // ctx.executePrivileged with the contract below.
 //
@@ -32,6 +32,7 @@ export const VIDEO_FORMATS = [
 export const AUDIO_FORMATS = [
   "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "aiff",
 ] as const;
+export const IMAGE_FORMATS = ["png", "jpg", "webp", "bmp", "tiff", "avif"] as const;
 
 // NOTE: contract schemas must be fully self-contained literals — the build
 // extracts this block into a generated file without surrounding helpers.
@@ -43,9 +44,14 @@ export const privileged = definePrivilegedContracts({
       format: z.enum([
         "mp4", "mkv", "webm", "avi", "mov", "flv", "wmv", "mpg", "ts", "m4v", "3gp", "ogv", "gif",
         "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "aiff",
+        "png", "jpg", "webp", "bmp", "tiff", "avif",
       ]),
       quality: z.enum(["高", "中", "低"]),
       resolution: z.enum(["原始", "1080p", "720p", "480p"]),
+      // Custom output size in pixels; null keeps the original side /
+      // auto-scales it to preserve the aspect ratio.
+      width: z.number().int().min(1).max(8192).nullable(),
+      height: z.number().int().min(1).max(8192).nullable(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -58,7 +64,10 @@ export const privileged = definePrivilegedContracts({
   },
 });
 
-type Format = (typeof VIDEO_FORMATS)[number] | (typeof AUDIO_FORMATS)[number];
+type Format =
+  | (typeof VIDEO_FORMATS)[number]
+  | (typeof AUDIO_FORMATS)[number]
+  | (typeof IMAGE_FORMATS)[number];
 type Quality = "高" | "中" | "低";
 type Resolution = "原始" | "1080p" | "720p" | "480p";
 
@@ -74,23 +83,66 @@ const RESOLUTION_HEIGHT: Record<Resolution, number | null> = {
   "480p": 480,
 };
 
+// Custom pixel size as an ffmpeg scale filter. One side null = auto
+// (-1, or -2 to stay even for video codecs that require it); both sides
+// given = exactly that size. Null when the user filled in neither.
+function customScale(
+  width: number | null,
+  height: number | null,
+  even: boolean,
+): string | null {
+  if (width === null && height === null) return null;
+  const side = (value: number | null) =>
+    value === null ? (even ? -2 : -1) : even ? Math.max(2, value - (value % 2)) : value;
+  return `scale=${side(width)}:${side(height)}:flags=lanczos`;
+}
+
 export function ffmpegArgs(
   inPath: string,
   outPath: string,
   format: Format,
   quality: Quality,
   resolution: Resolution,
+  width: number | null,
+  height: number | null,
 ): string[] {
   const q = QUALITY[quality];
   const args = [FFMPEG, "-y", "-i", inPath];
-  if ((VIDEO_FORMATS as readonly string[]).includes(format)) {
+  if ((IMAGE_FORMATS as readonly string[]).includes(format)) {
+    // Still image out: first frame only (also turns a video into a
+    // cover frame). Quality maps to each encoder's own knob.
+    args.push("-frames:v", "1");
+    switch (format) {
+      case "jpg":
+        args.push("-c:v", "mjpeg", "-q:v", quality === "高" ? "2" : quality === "中" ? "5" : "10");
+        break;
+      case "png":
+        args.push("-c:v", "png", "-compression_level", quality === "高" ? "9" : quality === "中" ? "6" : "1");
+        break;
+      case "webp":
+        args.push("-c:v", "libwebp", "-quality", quality === "高" ? "90" : quality === "中" ? "75" : "50");
+        break;
+      case "avif":
+        args.push("-c:v", "libaom-av1", "-crf", quality === "高" ? "18" : quality === "中" ? "28" : "38", "-b:v", "0");
+        break;
+      case "bmp":
+        args.push("-c:v", "bmp");
+        break;
+      default: // tiff
+        args.push("-c:v", "tiff");
+    }
+    const scale = customScale(width, height, false);
+    if (scale) args.push("-vf", scale);
+  } else if ((VIDEO_FORMATS as readonly string[]).includes(format)) {
     switch (format) {
       case "webm":
         args.push("-c:v", "libvpx-vp9", "-crf", q.crf, "-b:v", "0", "-c:a", "libopus", "-ar", "48000");
         break;
-      case "gif":
-        args.push("-vf", "fps=15,scale='min(640,iw)':-2:flags=lanczos", "-c:v", "gif", "-loop", "0");
+      case "gif": {
+        const gifScale = customScale(width, height, false) ?? "scale='min(640,iw)':-2:flags=lanczos";
+        args.push("-vf", `fps=15,${gifScale}`, "-c:v", "gif", "-loop", "0");
         break;
+      }
       case "ogv":
         args.push("-c:v", "libtheora", "-q:v", "7", "-c:a", "libvorbis");
         break;
@@ -115,9 +167,13 @@ export function ffmpegArgs(
           args.push("-movflags", "+faststart");
         }
     }
-    const height = RESOLUTION_HEIGHT[resolution];
-    if (height !== null && format !== "gif") {
-      args.push("-vf", `scale=-2:'min(${height},ih)'`);
+    // A custom pixel size wins over the resolution preset.
+    const scale = customScale(width, height, true);
+    const presetHeight = RESOLUTION_HEIGHT[resolution];
+    if (format !== "gif" && scale) {
+      args.push("-vf", scale);
+    } else if (format !== "gif" && presetHeight !== null) {
+      args.push("-vf", `scale=-2:'min(${presetHeight},ih)'`);
     }
   } else {
     args.push("-vn");
@@ -152,7 +208,7 @@ function lastErrorLine(logTail: string): string {
 }
 
 export const privilegedHandlers = definePrivilegedHandlers(privileged, {
-  async runConvert({ inputBase64, inputExt, format, quality, resolution }) {
+  async runConvert({ inputBase64, inputExt, format, quality, resolution, width, height }) {
     const dir = "/tmp/ffmpeg-convert";
     mkdirSync(dir, { recursive: true });
     const safeExt = /^[a-z0-9]+$/i.test(inputExt) ? inputExt.toLowerCase() : "dat";
@@ -161,7 +217,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     try {
       writeFileSync(inPath, Buffer.from(inputBase64, "base64"));
       rmSync(outPath, { force: true });
-      const proc = Bun.spawn(ffmpegArgs(inPath, outPath, format, quality, resolution), {
+      const proc = Bun.spawn(ffmpegArgs(inPath, outPath, format, quality, resolution, width, height), {
         stdout: "pipe",
         stderr: "pipe",
       });

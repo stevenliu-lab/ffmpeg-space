@@ -1,4 +1,4 @@
-# ffmpeg 轉碼器（Muse Space）
+# 媒體轉碼器（Muse Space）
 
 Built for Muse Spaces — 非官方專案，與 Meta 無關。
 
@@ -14,7 +14,7 @@ Built for Muse Spaces — 非官方專案，與 Meta 無關。
 不用自己設定環境，也不用懂程式。複製下面這段話貼給你的 **Muse**：
 
 ```text
-請幫我把 https://github.com/stevenliu-lab/ffmpeg-space 掛載成一個 fullstack 空間。repo 裡 muse-space/ 是已實測的 Muse 空間版原始碼，請照它原樣建立空間、不要自己重寫邏輯，只需把 ffmpeg 的工具路徑改成你環境裡實際的位置，並確認環境裡有安裝 ffmpeg（缺的自動安裝）。重要：轉檔必須用背景任務加前端輪詢進度，建立任務要立刻回傳 jobId，不要在單次請求裡同步等轉檔跑完，空間單次請求有 30 秒上限，同步等會被砍掉報錯或卡在建立任務。
+請幫我把 https://github.com/zelythur-lab/ffmpeg-space 掛載成一個 fullstack 空間。repo 裡 muse-space/ 是已實測的 Muse 空間版原始碼，請照它原樣建立空間、不要自己重寫邏輯，只需把 ffmpeg 的工具路徑改成你環境裡實際的位置，並確認環境裡有安裝 ffmpeg（缺的自動安裝）。重要：轉檔必須用背景任務加前端輪詢進度，建立任務要立刻回傳 jobId，不要在單次請求裡同步等轉檔跑完，空間單次請求有 30 秒上限，同步等會被砍掉報錯或卡在建立任務。
 ```
 
 掛好之後，在側邊欄點開空間就能直接用。

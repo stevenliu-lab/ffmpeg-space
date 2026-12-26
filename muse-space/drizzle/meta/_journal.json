@@ -22,6 +22,13 @@
       "when": 1798179528363,
       "tag": "0003_add_job_viewer_key",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798267841240,
+      "tag": "0004_add_custom_pixel_dimensions",
+      "breakpoints": true
     }
   ]
 }

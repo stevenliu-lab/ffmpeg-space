@@ -8,6 +8,10 @@ export const jobs = sqliteTable("jobs", {
   format: text("format").notNull(),
   quality: text("quality").notNull(),
   resolution: text("resolution").notNull(),
+  // Custom output size in pixels (image/video); null = keep original /
+  // auto-scale that side to preserve aspect ratio.
+  width: integer("width"),
+  height: integer("height"),
   status: text("status", {
     enum: ["uploading", "converting", "completed", "failed"],
   }).notNull(),

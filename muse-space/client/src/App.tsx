@@ -1,5 +1,6 @@
-// ffmpeg 轉碼器 — port of ~/workspace/ffmpeg-space/index.html:
-// 拖放/點選上傳 → 選格式（影片 13 種、音訊 9 種）/畫質/解析度 →
+// 媒體轉碼器 — port of ~/workspace/ffmpeg-space/index.html:
+// 拖放/點選上傳 → 選格式（影片 13 種、圖片 6 種、音訊 9 種）/畫質/解析度/
+// 自訂像素寬高 →
 // 上傳進度 → 轉換進度 → 下載成品（手機走系統分享存檔，比照 yt-dlp 空間）。
 //
 // 畫面狀態持久化：格式、畫質、解析度、原始檔名、任務編號存在
@@ -19,12 +20,16 @@ const VIDEO_FORMATS = [
 const AUDIO_FORMATS = [
   "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "aiff",
 ] as const;
-type Format = (typeof VIDEO_FORMATS)[number] | (typeof AUDIO_FORMATS)[number];
+const IMAGE_FORMATS = ["png", "jpg", "webp", "bmp", "tiff", "avif"] as const;
+type Format =
+  | (typeof VIDEO_FORMATS)[number]
+  | (typeof AUDIO_FORMATS)[number]
+  | (typeof IMAGE_FORMATS)[number];
 type Quality = "高" | "中" | "低";
 type Resolution = "原始" | "1080p" | "720p" | "480p";
 type ConvertResult = ApiResponse<typeof api, "startConvert">;
 
-const ALL_FORMATS: readonly string[] = [...VIDEO_FORMATS, ...AUDIO_FORMATS];
+const ALL_FORMATS: readonly string[] = [...VIDEO_FORMATS, ...IMAGE_FORMATS, ...AUDIO_FORMATS];
 const QUALITIES: Quality[] = ["高", "中", "低"];
 const RESOLUTIONS: Resolution[] = ["原始", "1080p", "720p", "480p"];
 
@@ -32,6 +37,9 @@ type PersistedState = {
   format: Format;
   quality: Quality;
   resolution: Resolution;
+  // Custom pixel size as typed ("" = not filled in).
+  width: string;
+  height: string;
   inputName: string | null;
   jobId: string | null;
   // A job the user cleared (or that expired) must not be resurrected by
@@ -46,6 +54,8 @@ function loadPersistedState(): PersistedState {
     format: "mp4",
     quality: "高",
     resolution: "原始",
+    width: "",
+    height: "",
     inputName: null,
     jobId: null,
     dismissedJobId: null,
@@ -64,6 +74,9 @@ function loadPersistedState(): PersistedState {
       resolution: RESOLUTIONS.includes(parsed.resolution as Resolution)
         ? (parsed.resolution as Resolution)
         : "原始",
+      width: typeof parsed.width === "string" && /^\d{1,4}$/.test(parsed.width) ? parsed.width : "",
+      height:
+        typeof parsed.height === "string" && /^\d{1,4}$/.test(parsed.height) ? parsed.height : "",
       inputName:
         typeof parsed.inputName === "string" && parsed.inputName ? parsed.inputName : null,
       jobId: typeof parsed.jobId === "string" && parsed.jobId ? parsed.jobId : null,
@@ -102,6 +115,8 @@ export function App() {
   const [format, setFormat] = useState<Format>(restored.format);
   const [quality, setQuality] = useState<Quality>(restored.quality);
   const [resolution, setResolution] = useState<Resolution>(restored.resolution);
+  const [width, setWidth] = useState(restored.width);
+  const [height, setHeight] = useState(restored.height);
   const [phase, setPhase] = useState<Phase>("idle");
   const [uploadPct, setUploadPct] = useState(0);
   const [elapsed, setElapsed] = useState(0);
@@ -128,6 +143,8 @@ export function App() {
         format,
         quality,
         resolution,
+        width,
+        height,
         inputName,
         jobId: pendingJobId,
         dismissedJobId,
@@ -137,7 +154,7 @@ export function App() {
       // Storage unavailable (private mode / cleared): the server-side
       // latest-job recovery below is the fallback.
     }
-  }, [format, quality, resolution, inputName, pendingJobId, dismissedJobId]);
+  }, [format, quality, resolution, width, height, inputName, pendingJobId, dismissedJobId]);
   // The finished file, fetched as soon as conversion completes so the save
   // tap can act synchronously inside the user gesture (same as yt-dlp 空間:
   // fetching on tap loses the gesture in mobile webviews).
@@ -145,6 +162,7 @@ export function App() {
   const [prepareState, setPrepareState] = useState<"idle" | "loading" | "ready" | "failed">("idle");
 
   const isAudio = (AUDIO_FORMATS as readonly string[]).includes(format);
+  const isImage = (IMAGE_FORMATS as readonly string[]).includes(format);
   const busy = phase === "uploading" || phase === "converting";
 
   const job = useQuery({
@@ -203,6 +221,8 @@ export function App() {
     setFormat(recovered.format);
     setQuality(recovered.quality);
     setResolution(recovered.resolution);
+    setWidth(recovered.width?.toString() ?? "");
+    setHeight(recovered.height?.toString() ?? "");
     setInputName(recovered.inputName);
     setPendingJobId(recovered.jobId);
   }, [latestJob.data, dismissedJobId]);
@@ -216,6 +236,8 @@ export function App() {
     setFormat(jobData.format);
     setQuality(jobData.quality);
     setResolution(jobData.resolution);
+    setWidth(jobData.width?.toString() ?? "");
+    setHeight(jobData.height?.toString() ?? "");
     setInputName(jobData.inputName);
   }, [jobData, pendingJobId]);
 
@@ -323,6 +345,15 @@ export function App() {
     pickFile(event.dataTransfer.files?.[0] ?? null);
   }
 
+  // "" = leave that side alone; undefined = typed something invalid.
+  function parsePixel(value: string): number | null | undefined {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return parsed >= 1 && parsed <= 8192 ? parsed : undefined;
+  }
+
   const convert = useMutation({
     mutationFn: async () => {
       if (!file) throw new Error("請先選擇檔案");
@@ -331,7 +362,9 @@ export function App() {
         fileSize: file.size,
         format,
         quality,
-        resolution: isAudio ? "原始" : resolution,
+        resolution: isAudio || isImage ? "原始" : resolution,
+        width: isAudio ? null : (parsePixel(width) ?? null),
+        height: isAudio ? null : (parsePixel(height) ?? null),
       });
       // Persist the job id the moment it exists, before uploading: if
       // the page dies from here on, the restored page keeps polling
@@ -380,6 +413,10 @@ export function App() {
     }
     if (file.size > MAX_UPLOAD_BYTES) {
       setError(`檔案太大了（${formatSize(file.size)}），上限 128MB`);
+      return;
+    }
+    if (!isAudio && (parsePixel(width) === undefined || parsePixel(height) === undefined)) {
+      setError("像素寬高請填 1–8192 的整數，或留空保持原尺寸");
       return;
     }
     interactedRef.current = true;
@@ -508,6 +545,13 @@ export function App() {
                   </option>
                 ))}
               </optgroup>
+              <optgroup label="圖片">
+                {IMAGE_FORMATS.map((f) => (
+                  <option key={f} value={f}>
+                    {f.toUpperCase()}
+                  </option>
+                ))}
+              </optgroup>
               <optgroup label="音訊">
                 {AUDIO_FORMATS.map((f) => (
                   <option key={f} value={f}>
@@ -536,17 +580,15 @@ export function App() {
               <option value="低">低</option>
             </select>
           </div>
+          {!isAudio && !isImage && (
           <div className="mt-3 flex items-center gap-3">
-            <label
-              htmlFor="resolution"
-              className={`${labelClass} ${isAudio ? "opacity-50" : ""}`}
-            >
+            <label htmlFor="resolution" className={labelClass}>
               解析度（影片）
             </label>
             <select
               id="resolution"
               value={resolution}
-              disabled={isAudio || busy}
+              disabled={busy}
               onChange={(event) => {
                 interactedRef.current = true;
                 setResolution(event.target.value as Resolution);
@@ -559,6 +601,51 @@ export function App() {
               <option value="480p">480p</option>
             </select>
           </div>
+          )}
+          {!isAudio && (
+            <>
+              <div className="mt-3 flex items-center gap-3">
+                <span className={labelClass}>自訂像素</span>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={8192}
+                  step={1}
+                  aria-label="寬度（像素）"
+                  placeholder="寬"
+                  value={width}
+                  disabled={busy}
+                  onChange={(event) => {
+                    interactedRef.current = true;
+                    setWidth(event.target.value);
+                  }}
+                  className={selectClass}
+                />
+                <span className="shrink-0 text-sm text-[var(--dim)]">×</span>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={8192}
+                  step={1}
+                  aria-label="高度（像素）"
+                  placeholder="高"
+                  value={height}
+                  disabled={busy}
+                  onChange={(event) => {
+                    interactedRef.current = true;
+                    setHeight(event.target.value);
+                  }}
+                  className={selectClass}
+                />
+              </div>
+              <p className="mt-1.5 pl-27 text-[13px] text-[var(--dim)]">
+                留空保持原尺寸；只填一邊，另一邊自動等比例；兩邊都填就照填的尺寸（可能拉伸）
+                {!isImage && "，填了像素就不用上面的解析度"}
+              </p>
+            </>
+          )}
 
           <button
             type="button"

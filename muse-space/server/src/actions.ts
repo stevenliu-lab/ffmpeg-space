@@ -1,4 +1,4 @@
-// ffmpeg 轉碼器 actions — the ~/workspace/ffmpeg-space program (上傳檔案、
+// 媒體轉碼器 actions — the ~/workspace/ffmpeg-space program (上傳檔案、
 // 選格式/畫質/解析度、ffmpeg 轉檔、進度、下載成品) as typed actions.
 //
 // Uploads arrive as base64 chunks (appendUploadChunk) and are assembled
@@ -21,7 +21,8 @@ const VIDEO_FORMATS = [
 const AUDIO_FORMATS = [
   "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma", "aiff",
 ] as const;
-const ALL_FORMATS = [...VIDEO_FORMATS, ...AUDIO_FORMATS] as const;
+const IMAGE_FORMATS = ["png", "jpg", "webp", "bmp", "tiff", "avif"] as const;
+const ALL_FORMATS = [...VIDEO_FORMATS, ...AUDIO_FORMATS, ...IMAGE_FORMATS] as const;
 type Format = (typeof ALL_FORMATS)[number];
 type Quality = "高" | "中" | "低";
 type Resolution = "原始" | "1080p" | "720p" | "480p";
@@ -65,6 +66,12 @@ const CONTENT_TYPES: Record<Format, string> = {
   opus: "audio/opus",
   wma: "audio/x-ms-wma",
   aiff: "audio/aiff",
+  png: "image/png",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  tiff: "image/tiff",
+  avif: "image/avif",
 };
 
 // Ported from ~/workspace/ffmpeg-space/server.py build_ffmpeg_args, with
@@ -82,23 +89,66 @@ const RESOLUTION_HEIGHT: Record<Resolution, number | null> = {
   "480p": 480,
 };
 
+// Custom pixel size as an ffmpeg scale filter. One side null = auto
+// (-1, or -2 to stay even for video codecs that require it); both sides
+// given = exactly that size. Null when the user filled in neither.
+function customScale(
+  width: number | null,
+  height: number | null,
+  even: boolean,
+): string | null {
+  if (width === null && height === null) return null;
+  const side = (value: number | null) =>
+    value === null ? (even ? -2 : -1) : even ? Math.max(2, value - (value % 2)) : value;
+  return `scale=${side(width)}:${side(height)}:flags=lanczos`;
+}
+
 function ffmpegArgs(
   inPath: string,
   outPath: string,
   format: Format,
   quality: Quality,
   resolution: Resolution,
+  width: number | null,
+  height: number | null,
 ): string[] {
   const q = QUALITY[quality];
   const args = ["/usr/bin/ffmpeg", "-y", "-i", inPath];
-  if ((VIDEO_FORMATS as readonly string[]).includes(format)) {
+  if ((IMAGE_FORMATS as readonly string[]).includes(format)) {
+    // Still image out: first frame only (also turns a video into a
+    // cover frame). Quality maps to each encoder's own knob.
+    args.push("-frames:v", "1");
+    switch (format) {
+      case "jpg":
+        args.push("-c:v", "mjpeg", "-q:v", quality === "高" ? "2" : quality === "中" ? "5" : "10");
+        break;
+      case "png":
+        args.push("-c:v", "png", "-compression_level", quality === "高" ? "9" : quality === "中" ? "6" : "1");
+        break;
+      case "webp":
+        args.push("-c:v", "libwebp", "-quality", quality === "高" ? "90" : quality === "中" ? "75" : "50");
+        break;
+      case "avif":
+        args.push("-c:v", "libaom-av1", "-crf", quality === "高" ? "18" : quality === "中" ? "28" : "38", "-b:v", "0");
+        break;
+      case "bmp":
+        args.push("-c:v", "bmp");
+        break;
+      default: // tiff
+        args.push("-c:v", "tiff");
+    }
+    const scale = customScale(width, height, false);
+    if (scale) args.push("-vf", scale);
+  } else if ((VIDEO_FORMATS as readonly string[]).includes(format)) {
     switch (format) {
       case "webm":
         args.push("-c:v", "libvpx-vp9", "-crf", q.crf, "-b:v", "0", "-c:a", "libopus", "-ar", "48000");
         break;
-      case "gif":
-        args.push("-vf", "fps=15,scale='min(640,iw)':-2:flags=lanczos", "-c:v", "gif", "-loop", "0");
+      case "gif": {
+        const gifScale = customScale(width, height, false) ?? "scale='min(640,iw)':-2:flags=lanczos";
+        args.push("-vf", `fps=15,${gifScale}`, "-c:v", "gif", "-loop", "0");
         break;
+      }
       case "ogv":
         args.push("-c:v", "libtheora", "-q:v", "7", "-c:a", "libvorbis");
         break;
@@ -123,9 +173,13 @@ function ffmpegArgs(
           args.push("-movflags", "+faststart");
         }
     }
-    const height = RESOLUTION_HEIGHT[resolution];
-    if (height !== null && format !== "gif") {
-      args.push("-vf", `scale=-2:'min(${height},ih)'`);
+    // A custom pixel size wins over the resolution preset.
+    const scale = customScale(width, height, true);
+    const presetHeight = RESOLUTION_HEIGHT[resolution];
+    if (format !== "gif" && scale) {
+      args.push("-vf", scale);
+    } else if (format !== "gif" && presetHeight !== null) {
+      args.push("-vf", `scale=-2:'min(${presetHeight},ih)'`);
     }
   } else {
     args.push("-vn");
@@ -264,6 +318,8 @@ const jobSnapshotSchema = z.object({
   format: z.enum(ALL_FORMATS),
   quality: z.enum(["高", "中", "低"]),
   resolution: z.enum(["原始", "1080p", "720p", "480p"]),
+  width: z.number().nullable(),
+  height: z.number().nullable(),
   startedAtMs: z.number(),
 });
 
@@ -280,6 +336,8 @@ async function jobSnapshot(ctx: Ctx, job: Job): Promise<z.infer<typeof jobSnapsh
     format: job.format as Format,
     quality: job.quality as Quality,
     resolution: job.resolution as Resolution,
+    width: job.width,
+    height: job.height,
     startedAtMs: job.createdAt.getTime(),
   };
 }
@@ -291,17 +349,17 @@ async function startAgentConvert(ctx: Ctx, job: Job, inputBlobKey: string) {
   const dir = `~/workspace/ffmpeg-space/jobs/${job.id}`;
   const inPath = `${dir}/input.${ext}`;
   const outPath = `${dir}/output.${format}`;
-  const command = ffmpegArgs(inPath, outPath, format, job.quality as Quality, job.resolution as Resolution)
+  const command = ffmpegArgs(inPath, outPath, format, job.quality as Quality, job.resolution as Resolution, job.width, job.height)
     .map(shellQuote)
     .join(" ");
   const inputUrl = await ctx.blobs.getUrl(inputBlobKey, { expiresInSeconds: 6 * 60 * 60 });
   const message = [
-    `Convert a media file for the ffmpeg 轉碼器 space (slug: ${ctx.slug}) and deliver the result back through its actions. Work efficiently; do not ask the user anything.`,
+    `Convert a media file for the 媒體轉碼器 space (slug: ${ctx.slug}) and deliver the result back through its actions. Work efficiently; do not ask the user anything.`,
     ``,
     `1. Download the uploaded input: mkdir -p ${dir} && curl -fsSL -o ${inPath} ${shellQuote(inputUrl)}`,
     `2. Get its duration in seconds: /usr/bin/ffprobe -v error -show_entries format=duration -of csv=p=0 ${inPath}`,
     `3. Run exactly this conversion in the background, redirecting stderr to ${dir}/ffmpeg.log: ${command}`,
-    `   While it runs, every ~20 seconds read the last time=HH:MM:SS.ss value from the log, compute percent = elapsed/duration*100 (cap at 99), and call artifact action updateJobProgress on slug ${ctx.slug} with {"jobId":"${job.id}","progress":<percent>,"message":"轉換中 <percent>%"}. Skip progress calls if it finishes quickly.`,
+    `   While it runs, every ~20 seconds read the last time=HH:MM:SS.ss value from the log, compute percent = elapsed/duration*100 (cap at 99), and call artifact action updateJobProgress on slug ${ctx.slug} with {"jobId":"${job.id}","progress":<percent>,"message":"轉換中 <percent>%"}. Skip progress calls if it finishes quickly or the duration is unavailable (still image).`,
     `4. If ffmpeg exits non-zero, call action failJob with {"jobId":"${job.id}","message":"轉換失敗：<last error line from the log>"} and stop.`,
     `5. On success, split the output into 8MB pieces: cd ${dir} && split -b 8M output.${format} part-  (pieces are named part-aa, part-ab, ... in order).`,
     `6. For each piece in order, call action appendJobChunk with {"jobId":"${job.id}","index":<0-based index>,"totalChunks":<piece count>,"dataBase64":{"$file":"/home/hatch/workspace/ffmpeg-space/jobs/${job.id}/<piece name>"}}.`,
@@ -344,13 +402,15 @@ const convertResult = z.object({
 
 export const Actions = {
   createJob: defineAction({
-    description: "建立轉檔作業（檔名、大小、輸出格式、畫質、解析度），回傳 jobId 供分段上傳。",
+    description: "建立轉檔作業（檔名、大小、輸出格式、畫質、解析度、自訂像素寬高），回傳 jobId 供分段上傳。",
     request: z.object({
       filename: z.string().trim().min(1, "請選擇檔案").max(300),
       fileSize: z.number().int().positive().max(MAX_UPLOAD_BYTES),
       format: z.enum(ALL_FORMATS),
       quality: z.enum(["高", "中", "低"]),
       resolution: z.enum(["原始", "1080p", "720p", "480p"]),
+      width: z.number().int().min(1).max(8192).nullable(),
+      height: z.number().int().min(1).max(8192).nullable(),
     }),
     response: z.object({ jobId: z.string() }),
     async handler(ctx, args) {
@@ -363,6 +423,8 @@ export const Actions = {
         format: args.format,
         quality: args.quality,
         resolution: args.resolution,
+        width: args.width,
+        height: args.height,
         status: "uploading",
         progress: 0,
         message: "上傳中",
@@ -469,6 +531,8 @@ export const Actions = {
           format,
           quality: job.quality as Quality,
           resolution: job.resolution as Resolution,
+          width: job.width,
+          height: job.height,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : "未知錯誤";
@@ -567,7 +631,7 @@ export const Actions = {
   }),
 
   updateJobProgress: defineAction({
-    description: "背景轉換 agent 回報進度百分比與訊息，供轉碼器 UI 顯示。",
+    description: "背景轉換 agent 回報進度百分比與訊息，供媒體轉碼器 UI 顯示。",
     request: z.object({
       jobId: z.string().min(1).max(64),
       progress: z.number().min(0).max(100),
