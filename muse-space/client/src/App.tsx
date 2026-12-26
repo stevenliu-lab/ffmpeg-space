@@ -3,6 +3,10 @@
 // 自訂像素寬高 →
 // 上傳進度 → 轉換進度 → 下載成品（手機走系統分享存檔，比照 yt-dlp 空間）。
 //
+// 成品存到裝置後立刻呼叫 deleteJob 刪掉伺服器暫存，不等 15 分鐘；
+// 15 分鐘自動刪除只作沒下載時的備援。直接連結下載（大檔）無法偵測
+// 下載完成，改顯示「已下載完成，刪除暫存」按鈕讓使用者取走後立刻刪。
+//
 // 畫面狀態持久化：格式、畫質、解析度、原始檔名、任務編號存在
 // localStorage，頁面重新載入、切換 App、離開再回來都會恢復並繼續輪詢
 // getJob，完成後下載按鈕還在。localStorage 被清掉時，改向伺服器問自己
@@ -42,6 +46,8 @@ type PersistedState = {
   height: string;
   inputName: string | null;
   jobId: string | null;
+  // Per-job token authorizing deleteJob after a reload.
+  deleteToken: string | null;
   // A job the user cleared (or that expired) must not be resurrected by
   // the server-side latest-job recovery on the next load.
   dismissedJobId: string | null;
@@ -58,6 +64,7 @@ function loadPersistedState(): PersistedState {
     height: "",
     inputName: null,
     jobId: null,
+    deleteToken: null,
     dismissedJobId: null,
   };
   try {
@@ -80,6 +87,8 @@ function loadPersistedState(): PersistedState {
       inputName:
         typeof parsed.inputName === "string" && parsed.inputName ? parsed.inputName : null,
       jobId: typeof parsed.jobId === "string" && parsed.jobId ? parsed.jobId : null,
+      deleteToken:
+        typeof parsed.deleteToken === "string" && parsed.deleteToken ? parsed.deleteToken : null,
       dismissedJobId:
         typeof parsed.dismissedJobId === "string" && parsed.dismissedJobId
           ? parsed.dismissedJobId
@@ -123,8 +132,15 @@ export function App() {
   const [error, setError] = useState("");
   const [result, setResult] = useState<ConvertResult | null>(null);
   const [pendingJobId, setPendingJobId] = useState<string | null>(restored.jobId);
+  const [deleteToken, setDeleteToken] = useState<string | null>(restored.deleteToken);
   const [dismissedJobId, setDismissedJobId] = useState<string | null>(restored.dismissedJobId);
   const [dragover, setDragover] = useState(false);
+  // True once the server copy has been deleted after the user took the
+  // file; the in-memory preparedFile stays saveable either way.
+  const [serverDeleted, setServerDeleted] = useState(false);
+  // A direct-link download was started; offer the delete button, since
+  // the page cannot observe that download finishing.
+  const [directDownloadStarted, setDirectDownloadStarted] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Once the user touches the form, a late latest-job recovery must not
   // overwrite what they picked.
@@ -135,6 +151,10 @@ export function App() {
   // still in "uploading" without it means the page died mid-upload and
   // the file is gone, so it can never finish.
   const activeUploadRef = useRef(false);
+  // Set synchronously when the server copy is being deleted after a
+  // save, so the prefetch effect does not throw away the in-memory
+  // file when the download URL disappears with the job.
+  const keepPreparedRef = useRef(false);
 
   // Persist form + job state on every change.
   useEffect(() => {
@@ -147,6 +167,7 @@ export function App() {
         height,
         inputName,
         jobId: pendingJobId,
+        deleteToken,
         dismissedJobId,
       };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -154,7 +175,7 @@ export function App() {
       // Storage unavailable (private mode / cleared): the server-side
       // latest-job recovery below is the fallback.
     }
-  }, [format, quality, resolution, width, height, inputName, pendingJobId, dismissedJobId]);
+  }, [format, quality, resolution, width, height, inputName, pendingJobId, deleteToken, dismissedJobId]);
   // The finished file, fetched as soon as conversion completes so the save
   // tap can act synchronously inside the user gesture (same as yt-dlp 空間:
   // fetching on tap loses the gesture in mobile webviews).
@@ -225,6 +246,7 @@ export function App() {
     setHeight(recovered.height?.toString() ?? "");
     setInputName(recovered.inputName);
     setPendingJobId(recovered.jobId);
+    setDeleteToken(recovered.deleteToken);
   }, [latestJob.data, dismissedJobId]);
 
   // A restored job id alone is enough to rebuild the form from the
@@ -251,7 +273,7 @@ export function App() {
       setPendingJobId(null);
       setResult(null);
       setPhase("error");
-      setError(job.data?.message || "找不到此作業，或檔案已超過 15 分鐘自動刪除");
+      setError(job.data?.message || "找不到此作業（可能已下載刪除，或超過 15 分鐘自動刪除）");
       return;
     }
     if (!jobData) return;
@@ -291,8 +313,12 @@ export function App() {
   // direct link instead of being held in memory).
   useEffect(() => {
     if (!downloadUrl || (downloadSize !== null && downloadSize > 64 * 1024 * 1024)) {
-      setPreparedFile(null);
-      setPrepareState("idle");
+      // After a save the server copy is deleted and the URL vanishes,
+      // but the bytes already in memory stay available for re-saving.
+      if (!keepPreparedRef.current) {
+        setPreparedFile(null);
+        setPrepareState("idle");
+      }
       return;
     }
     const controller = new AbortController();
@@ -317,12 +343,43 @@ export function App() {
 
   function resetResult() {
     // Remember the cleared job so latest-job recovery does not bring it
-    // back on the next load.
-    if (pendingJobId !== null) setDismissedJobId(pendingJobId);
+    // back on the next load, and delete its server-side temp files now
+    // instead of leaving them for the 15-minute sweep.
+    if (pendingJobId !== null) {
+      setDismissedJobId(pendingJobId);
+      void api.deleteJob({ jobId: pendingJobId, deleteToken }).catch(() => {});
+    }
+    setDeleteToken(null);
+    keepPreparedRef.current = false;
+    setServerDeleted(false);
+    setDirectDownloadStarted(false);
     setResult(null);
     setPendingJobId(null);
     setPhase("idle");
     setError("");
+  }
+
+  // The user has taken the finished file: delete the server copy right
+  // away. Stop polling first so the deleted job is not reported back as
+  // "not found"; the in-memory file remains for re-saving.
+  function deleteServerCopy() {
+    const jobId = pendingJobId ?? result?.jobId ?? null;
+    if (jobId === null || serverDeleted) return;
+    keepPreparedRef.current = true;
+    setDismissedJobId(jobId);
+    setPendingJobId(null);
+    setDirectDownloadStarted(false);
+    api
+      .deleteJob({ jobId, deleteToken })
+      .then((res) => {
+        if (res.deleted) {
+          setServerDeleted(true);
+          setDeleteToken(null);
+        } else {
+          setError("伺服器暫存刪除失敗，將在 15 分鐘後自動刪除");
+        }
+      })
+      .catch(() => setError("伺服器暫存刪除失敗，將在 15 分鐘後自動刪除"));
   }
 
   function pickFile(next: File | null) {
@@ -357,7 +414,7 @@ export function App() {
   const convert = useMutation({
     mutationFn: async () => {
       if (!file) throw new Error("請先選擇檔案");
-      const { jobId } = await api.createJob({
+      const { jobId, deleteToken: newDeleteToken } = await api.createJob({
         filename: file.name,
         fileSize: file.size,
         format,
@@ -370,6 +427,7 @@ export function App() {
       // the page dies from here on, the restored page keeps polling
       // this job and the finished download button survives.
       setPendingJobId(jobId);
+      setDeleteToken(newDeleteToken);
       setDismissedJobId(null);
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
       for (let index = 0; index < totalChunks; index++) {
@@ -421,6 +479,9 @@ export function App() {
     }
     interactedRef.current = true;
     activeUploadRef.current = true;
+    keepPreparedRef.current = false;
+    setServerDeleted(false);
+    setDirectDownloadStarted(false);
     setError("");
     setResult(null);
     // Keep the previous job id until createJob returns the new one, so a
@@ -448,12 +509,23 @@ export function App() {
     if (!preparedFile) return;
     const touch = window.matchMedia("(pointer: coarse)").matches;
     if (touch && typeof navigator.canShare === "function" && navigator.canShare({ files: [preparedFile] })) {
-      navigator.share({ files: [preparedFile], title: preparedFile.name }).catch((shareError: unknown) => {
-        if (shareError instanceof Error && shareError.name === "AbortError") return;
-        anchorDownload(preparedFile);
-      });
+      navigator
+        .share({ files: [preparedFile], title: preparedFile.name })
+        .then(() => {
+          // Saved/shared: the server copy goes away immediately. A
+          // cancelled share sheet (AbortError) keeps it for a retry.
+          deleteServerCopy();
+        })
+        .catch((shareError: unknown) => {
+          if (shareError instanceof Error && shareError.name === "AbortError") return;
+          anchorDownload(preparedFile);
+          deleteServerCopy();
+        });
     } else {
+      // The anchor downloads from memory, so deleting the server copy
+      // right away cannot truncate it.
       anchorDownload(preparedFile);
+      deleteServerCopy();
     }
   }
 
@@ -657,7 +729,7 @@ export function App() {
               ? "上傳中…"
               : phase === "converting"
                 ? "轉換中…"
-                : completed
+                : completed && !serverDeleted
                   ? "轉換完成"
                   : "開始轉換"}
           </button>
@@ -684,23 +756,27 @@ export function App() {
             </div>
           )}
 
-          {/* 下載成品 */}
-          {completed && downloadUrl && prepareState === "ready" && preparedFile && (
+          {/* 下載成品。存檔後伺服器暫存立刻刪除；preparedFile 在記憶體
+              裡，刪完仍可再存一次。 */}
+          {completed && prepareState === "ready" && preparedFile && (downloadUrl || serverDeleted) && (
             <>
               <button
                 type="button"
                 onClick={handleSave}
                 className="mt-4 block w-full rounded-lg bg-[var(--success)] px-6 py-3 text-center text-base font-bold text-white transition-colors hover:bg-[var(--success-hover)]"
               >
-                {`下載 ${downloadFilename ?? "成品"}${downloadSize ? `（${formatSize(downloadSize)}）` : ""}`}
+                {`下載 ${downloadFilename ?? preparedFile.name}${downloadSize || preparedFile.size ? `（${formatSize(downloadSize ?? preparedFile.size)}）` : ""}`}
               </button>
-              <a
-                href={downloadUrl}
-                download={downloadFilename ?? undefined}
-                className="mt-2 block py-1 text-center text-sm text-[var(--dim)] underline"
-              >
-                或點此直接下載
-              </a>
+              {downloadUrl && !serverDeleted && (
+                <a
+                  href={downloadUrl}
+                  download={downloadFilename ?? undefined}
+                  onClick={() => setDirectDownloadStarted(true)}
+                  className="mt-2 block py-1 text-center text-sm text-[var(--dim)] underline"
+                >
+                  或點此直接下載
+                </a>
+              )}
             </>
           )}
           {completed && downloadUrl && prepareState === "loading" && (
@@ -712,30 +788,49 @@ export function App() {
               準備檔案中…
             </button>
           )}
-          {completed && downloadUrl && (prepareState === "failed" || prepareState === "idle") && (
+          {completed && downloadUrl && !serverDeleted && (prepareState === "failed" || prepareState === "idle") && (
             <a
               href={downloadUrl}
               download={downloadFilename ?? undefined}
+              onClick={() => setDirectDownloadStarted(true)}
               className="mt-4 block w-full rounded-lg bg-[var(--success)] px-6 py-3 text-center text-base font-bold text-white transition-colors hover:bg-[var(--success-hover)]"
             >
               {`下載 ${downloadFilename ?? "成品"}${downloadSize ? `（${formatSize(downloadSize)}）` : ""}`}
             </a>
           )}
 
-          {/* 清除任務狀態：恢復的任務卡住或不想等時，回到乾淨表單重試 */}
-          {pendingJobId !== null && phase !== "uploading" && (
+          {/* 直接連結下載無法偵測完成時機：取走後點此立刻刪暫存，
+              不用等 15 分鐘。 */}
+          {completed && directDownloadStarted && !serverDeleted && (
+            <button
+              type="button"
+              onClick={deleteServerCopy}
+              className="mt-3 block w-full rounded-lg border border-[var(--border)] px-6 py-2.5 text-center text-sm text-[var(--text)] transition-colors hover:bg-[var(--surface-alt)]"
+            >
+              已下載完成，刪除伺服器暫存
+            </button>
+          )}
+          {serverDeleted && (
+            <p className="mt-3 text-center text-sm text-[var(--dim)]">
+              已取走檔案，伺服器上的暫存已刪除。
+            </p>
+          )}
+
+          {/* 清除任務狀態：連伺服器暫存一起刪，回到乾淨表單重試 */}
+          {((pendingJobId !== null && phase !== "uploading") || serverDeleted) && (
             <button
               type="button"
               onClick={resetResult}
               className="mt-3 block w-full py-1 text-center text-sm text-[var(--dim)] underline"
             >
-              清除目前任務，重新開始
+              {serverDeleted ? "重新開始" : "刪除目前任務與暫存，重新開始"}
             </button>
           )}
 
           <p className="mt-4 text-center text-[13px] leading-relaxed text-[var(--dim)]">
-            上傳檔與成品會在 15 分鐘後自動刪除，不會留在伺服器——
-            不用把檔案交給可能偷偷備份的第三方轉檔網站。請在時限內下載成品。
+            成品下載存檔後，伺服器暫存立刻刪除，不等 15 分鐘；
+            還沒下載的檔案 15 分鐘後自動刪除，不會留在伺服器——
+            不用把檔案交給可能偷偷備份的第三方轉檔網站。
           </p>
 
           {/* 錯誤 */}

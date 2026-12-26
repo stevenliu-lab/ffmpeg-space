@@ -28,8 +28,10 @@ type Quality = "高" | "中" | "低";
 type Resolution = "原始" | "1080p" | "720p" | "480p";
 
 const MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
-// Uploaded inputs, finished outputs and job rows are deleted 15 minutes
-// after the job last changed state, so nothing lingers on the server.
+// The finished output is deleted the moment the user takes it (the
+// client calls deleteJob right after saving, or when clearing the
+// job). This 15-minute retention is only the backstop for jobs nobody
+// ever downloads, so nothing lingers on the server either way.
 const RETENTION_MS = 15 * 60 * 1000;
 // An uploading/converting job with no progress for this long is dead
 // (page closed mid-upload, background agent session recycled). Upload
@@ -255,13 +257,31 @@ function viewerKey(ctx: Ctx): string | null {
   return null;
 }
 
+// Delete one job right now: input blob, output blob, leftover chunks
+// and the row. Called by the client as soon as the finished file has
+// been saved to the device, and when the user clears/abandons a job —
+// the temp files do not wait for the 15-minute backstop sweep.
+async function deleteJobNow(ctx: Ctx, jobId: string): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, jobId));
+  if (!job) return false;
+  if (job.inputBlobKey) await ctx.blobs.delete(job.inputBlobKey).catch(() => {});
+  if (job.blobKey) await ctx.blobs.delete(job.blobKey).catch(() => {});
+  await db.delete(schema.jobChunks).where(eq(schema.jobChunks.jobId, jobId));
+  await db.delete(schema.jobs).where(eq(schema.jobs.id, jobId));
+  ctx.invalidateQueries();
+  return true;
+}
+
 // Sweep dead and expired jobs. First, an uploading/converting job silent
 // for over 20 minutes is marked failed (not deleted) so a page that
 // restored its job id sees a retryable failure instead of polling a
 // corpse forever. Then every finished/failed job untouched for over 15
 // minutes is deleted with its input blob, output blob and leftover
-// chunks. Active uploads/conversions keep updatedAt fresh (chunk and
-// progress calls touch it), so they are never swept mid-flight.
+// chunks — the backstop for outputs nobody downloaded (downloaded ones
+// are already gone via deleteJob). Active uploads/conversions keep
+// updatedAt fresh (chunk and progress calls touch it), so they are
+// never swept mid-flight.
 async function cleanupExpiredJobs(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
   const stale = await db
@@ -321,9 +341,16 @@ const jobSnapshotSchema = z.object({
   width: z.number().nullable(),
   height: z.number().nullable(),
   startedAtMs: z.number(),
+  // Only filled in for the job's creator (latest-job recovery), never
+  // for a plain getJob by id: it authorizes deleteJob.
+  deleteToken: z.string().nullable(),
 });
 
-async function jobSnapshot(ctx: Ctx, job: Job): Promise<z.infer<typeof jobSnapshotSchema>> {
+async function jobSnapshot(
+  ctx: Ctx,
+  job: Job,
+  includeDeleteToken = false,
+): Promise<z.infer<typeof jobSnapshotSchema>> {
   return {
     jobId: job.id,
     status: job.status,
@@ -339,6 +366,7 @@ async function jobSnapshot(ctx: Ctx, job: Job): Promise<z.infer<typeof jobSnapsh
     width: job.width,
     height: job.height,
     startedAtMs: job.createdAt.getTime(),
+    deleteToken: includeDeleteToken ? job.deleteToken : null,
   };
 }
 
@@ -402,7 +430,8 @@ const convertResult = z.object({
 
 export const Actions = {
   createJob: defineAction({
-    description: "建立轉檔作業（檔名、大小、輸出格式、畫質、解析度、自訂像素寬高），回傳 jobId 供分段上傳。",
+    description:
+      "建立轉檔作業（檔名、大小、輸出格式、畫質、解析度、自訂像素寬高），回傳 jobId 供分段上傳，以及刪除暫存用的 deleteToken。",
     request: z.object({
       filename: z.string().trim().min(1, "請選擇檔案").max(300),
       fileSize: z.number().int().positive().max(MAX_UPLOAD_BYTES),
@@ -412,13 +441,15 @@ export const Actions = {
       width: z.number().int().min(1).max(8192).nullable(),
       height: z.number().int().min(1).max(8192).nullable(),
     }),
-    response: z.object({ jobId: z.string() }),
+    response: z.object({ jobId: z.string(), deleteToken: z.string() }),
     async handler(ctx, args) {
       await cleanupExpiredJobs(ctx);
       const jobId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const deleteToken = crypto.randomUUID();
       await ctx.db<typeof schema>().insert(schema.jobs).values({
         id: jobId,
         viewerKey: viewerKey(ctx),
+        deleteToken,
         inputName: args.filename,
         format: args.format,
         quality: args.quality,
@@ -429,7 +460,7 @@ export const Actions = {
         progress: 0,
         message: "上傳中",
       });
-      return { jobId };
+      return { jobId, deleteToken };
     },
   }),
 
@@ -443,6 +474,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // The job may have been deleted (user cleared it); do not leave
+      // orphan chunks behind for a job that no longer exists.
+      const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      if (!job) return { ok: false };
       await db
         .insert(schema.jobChunks)
         .values({ jobId: args.jobId, chunkIndex: args.index, data: args.dataBase64 })
@@ -595,7 +630,7 @@ export const Actions = {
         return {
           found: false,
           job: null,
-          message: "找不到此作業，或檔案已超過 15 分鐘自動刪除",
+          message: "找不到此作業（可能已下載刪除，或超過 15 分鐘自動刪除）",
         };
       }
       return { found: true, job: await jobSnapshot(ctx, job), message: job.message };
@@ -626,7 +661,9 @@ export const Actions = {
               .limit(1)
           : await db.select().from(schema.jobs).orderBy(desc(schema.jobs.createdAt)).limit(1);
       if (!job) return { job: null };
-      return { job: await jobSnapshot(ctx, job) };
+      // Creator/owner only (checked above), so the delete token can go
+      // back with the snapshot for the recovered page to delete with.
+      return { job: await jobSnapshot(ctx, job, true) };
     },
   }),
 
@@ -660,6 +697,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // The user may have deleted the job mid-conversion; do not leave
+      // orphan chunks (or, in completeJob, an orphan output blob).
+      const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      if (!job) return { ok: false };
       await db
         .insert(schema.jobChunks)
         .values({ jobId: args.jobId, chunkIndex: args.index, data: args.dataBase64 })
@@ -691,6 +732,16 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), fileSize: z.number().nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const [existing] = await db
+        .select()
+        .from(schema.jobs)
+        .where(eq(schema.jobs.id, args.jobId));
+      if (!existing) {
+        // Deleted while converting: drop any slices instead of storing
+        // an output blob nobody can reach or clean up.
+        await db.delete(schema.jobChunks).where(eq(schema.jobChunks.jobId, args.jobId));
+        return { ok: false, fileSize: null };
+      }
       const chunks = await db
         .select()
         .from(schema.jobChunks)
@@ -754,8 +805,37 @@ export const Actions = {
     },
   }),
 
+  deleteJob: defineAction({
+    description:
+      "立刻刪除一個轉檔作業的上傳檔、成品與紀錄。成品下載存檔完成後、或使用者清除任務時呼叫，不等 15 分鐘自動清理。需附建立時發的 deleteToken，或以建立者/擁有者身分呼叫。",
+    request: z.object({
+      jobId: z.string().min(1).max(64),
+      deleteToken: z.string().min(1).max(128).nullable(),
+    }),
+    response: z.object({ ok: z.boolean(), deleted: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      if (!job) return { ok: true, deleted: false };
+      // Knowing a job id is not enough to destroy its files: require
+      // the per-job token issued at creation, the creator's identity,
+      // or the space owner. Legacy rows without a token fall back to
+      // identity (an identity-less guest job can be cleared by an
+      // identity-less caller, as before; they expire in 15 minutes).
+      const key = viewerKey(ctx);
+      const authorized =
+        (job.deleteToken !== null && args.deleteToken === job.deleteToken) ||
+        ctx.viewer?.isOwner === true ||
+        (job.viewerKey !== null && key === job.viewerKey) ||
+        (job.deleteToken === null && job.viewerKey === null && key === null);
+      if (!authorized) return { ok: false, deleted: false };
+      return { ok: true, deleted: await deleteJobNow(ctx, args.jobId) };
+    },
+  }),
+
   cleanupExpired: defineAction({
-    description: "刪除超過 15 分鐘未更新的轉檔作業，包含上傳檔、成品與紀錄（排程每 5 分鐘自動執行）。",
+    description:
+      "備援清理：刪除超過 15 分鐘未更新、且沒被下載取走的轉檔作業，包含上傳檔、成品與紀錄（排程每 5 分鐘自動執行）。",
     request: z.object({}),
     response: z.object({ deleted: z.number() }),
     async handler(ctx) {

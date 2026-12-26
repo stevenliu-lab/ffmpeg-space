@@ -20,6 +20,10 @@ export const jobs = sqliteTable("jobs", {
   // Who created the job (verified viewer identity), so latest-job
   // recovery can hand a finished file back to its creator and nobody else.
   viewerKey: text("viewer_key"),
+  // Unguessable per-job token issued to the creator at createJob; the
+  // client must present it to deleteJob, so knowing a job id alone is
+  // not enough to destroy someone else's files. Null on legacy rows.
+  deleteToken: text("delete_token"),
   inputBlobKey: text("input_blob_key"),
   blobKey: text("blob_key"),
   filename: text("filename"),

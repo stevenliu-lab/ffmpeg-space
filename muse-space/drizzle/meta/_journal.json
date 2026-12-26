@@ -29,6 +29,13 @@
       "when": 1798267841240,
       "tag": "0004_add_custom_pixel_dimensions",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798279976711,
+      "tag": "0005_add_job_delete_token",
+      "breakpoints": true
     }
   ]
 }
